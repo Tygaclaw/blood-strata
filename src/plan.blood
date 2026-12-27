@@ -1,0 +1,127 @@
+/// The memory planner: how one VRAM budget is split between the KV cache, the recurrent state and
+/// the expert cache. Ported from Strata's `engine/include/strata/plan/plan.hpp`.
+///
+/// Every cost is derived from the model's geometry. A plan that cannot be honoured is refused at
+/// startup, because the alternative is running out of memory in the middle of a reply.
+namespace strata.plan
+
+/// The shape of Qwen3.8-Flash-Next, the model Strata's planner was written for.
+@derive(Eq)
+pub struct Geometry {
+    pub n_layers: u64 = 48
+    /// The full-attention layers. The rest are recurrent (GDN) layers.
+    pub n_qsa_layers: u64 = 12
+    pub n_kv_heads: u64 = 2
+    pub head_dim: u64 = 256
+    /// The KV cache is INT8 with one fp16 scale per `kv_group` elements.
+    pub kv_group: u64 = 64
+    /// The indexer pools one key per block of this many tokens.
+    pub qsa_block: u64 = 4
+    /// One key head is shared by all four query heads. Only the key is cached, so counting the
+    /// query heads here would make the KV cache look four times too big.
+    pub indexer_key_heads: u64 = 1
+    pub indexer_key_dim: u64 = 128
+    pub ssm_state_size: u64 = 128
+    pub ssm_v_heads: u64 = 48
+    pub ssm_d_conv: u64 = 4
+    pub ssm_conv_channels: u64 = 10_240
+}
+
+pub fn Geometry.n_gdn_layers(g: Geometry) -> u64 { g.n_layers - g.n_qsa_layers }
+
+/// Bytes that have to live in VRAM besides the KV cache.
+@derive(Copy, Eq)
+pub struct Costs {
+    pub expert_blob: u64 = 1_382_400
+    pub dense_bytes: u64 = 0
+    pub embd_bytes: u64 = 0
+    pub mtp_bytes: u64 = 0
+    pub workspace_bytes: u64 = 0
+    pub state_bytes: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Plan {
+    pub max_context: u64
+    pub kv_bytes: u64
+    pub state_bytes: u64
+    pub cache_bytes: u64
+    pub cache_slots: u64
+    pub vram_budget: u64
+    pub vram_used: u64
+    pub dram_experts: u64
+}
+
+/// The context and the fixed costs do not fit together.
+pub struct DoesNotClose { pub why: str }
+
+const F32_BYTES: u64 = 4
+
+/// The VRAM pool Strata's reference table divides between the KV cache and the expert cache.
+pub const VRAM_POOL_BYTES: u64 = 5_943_000_000
+
+/// Recurrent state plus convolution history for one sequence. It can never be evicted, so leaving
+/// it out would overcommit the card by 117.7 MB, which is 85 expert slots.
+pub fn state_bytes(g: Geometry) -> u64 {
+    let recurrence = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size * F32_BYTES
+    let conv_history = (g.ssm_d_conv - 1) * g.ssm_conv_channels * F32_BYTES
+    g.n_gdn_layers() * (recurrence + conv_history)
+}
+
+/// INT8 keys and values, their scales, and the pooled indexer key.
+pub fn kv_bytes_per_token(g: Geometry) -> u64 {
+    let kv_elems = 2 * g.n_kv_heads * g.head_dim
+    let kv_scales = kv_elems / g.kv_group * 2
+    let indexer = g.indexer_key_heads * g.indexer_key_dim / g.qsa_block
+    g.n_qsa_layers * (kv_elems + kv_scales + indexer)
+}
+
+pub fn make_plan(
+    max_context: u64,
+    g: Geometry,
+    c: Costs,
+    pool: u64 = VRAM_POOL_BYTES,
+) -> Plan fails { DoesNotClose } {
+    // The original's arithmetic wraps here, so an absurd context could look small enough to fit.
+    let kv = kv_bytes_per_token(g).checked_mul(max_context) catch {
+        std.Overflow { .. } => fail DoesNotClose { why: "max-context $max_context is too large to plan" },
+    }
+    let fixed = c.dense_bytes + c.embd_bytes + c.mtp_bytes + c.workspace_bytes + c.state_bytes
+    let need = kv.checked_add(fixed) catch {
+        std.Overflow { .. } => fail DoesNotClose { why: "max-context $max_context is too large to plan" },
+    }
+    if need > pool {
+        fail DoesNotClose {
+            why: "max-context $max_context needs $need B of the $pool B VRAM pool; reduce --max-context",
+        }
+    }
+    let cache = pool - need
+    let slots = cache / c.expert_blob
+    if slots == 0 {
+        fail DoesNotClose { why: "no room for even one expert cache slot at max-context $max_context" }
+    }
+    Plan {
+        max_context,
+        kv_bytes: kv,
+        state_bytes: c.state_bytes,
+        cache_bytes: cache,
+        cache_slots: slots,
+        vram_budget: pool,
+        // The remainder after the last whole slot is unusable, not free.
+        vram_used: pool - cache % c.expert_blob,
+        dram_experts: c.dense_bytes + c.embd_bytes,
+    }
+}
+
+priv fn gb(bytes: u64) -> str { std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1e9, 6) }
+
+/// The report `strata-plan` prints, character for character.
+pub fn Plan.report(p: Plan) -> str {
+    let s = "memory plan  --max-context ${p.max_context}\n"
+    s.push("  KV + indexer keys   ${gb(p.kv_bytes)} GB\n")
+    s.push("  recurrent state     ${gb(p.state_bytes)} GB  (GDN recurrence + conv history, NOT evictable)\n")
+    s.push("  expert cache        ${gb(p.cache_bytes)} GB  (${p.cache_slots} slots of 1,382,400 B)\n")
+    s.push("  VRAM pool           ${gb(p.vram_budget)} GB\n")
+    s.push("  expert arena (DRAM) ${gb(p.dram_experts)} GB\n")
+    s
+}

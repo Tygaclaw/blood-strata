@@ -17,3 +17,9 @@ desktop.ini
 # Logs and temporary files
 *.log
 tmp/
+
+# Built by blood and parity/check.sh
+/strata
+/blood-strata
+/.parity/
+/.blood/

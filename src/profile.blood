@@ -1,0 +1,135 @@
+/// The learned expert profile: which experts are worth keeping in VRAM, hottest first.
+/// Ported from Strata's `engine/src/core/expert_cache.cpp`.
+///
+/// A `STRP` file holds five little-endian u32s (version, layers, experts, slots, ranked), then the
+/// ranked (layer, expert) pairs as u16s, then every pair's rank as an i32, or -1.
+namespace strata.profile
+
+@derive(Copy, Eq)
+pub struct Pair {
+    pub layer: u32
+    pub expert: u32
+}
+
+pub struct Profile {
+    pub ranked: Vec<Pair>
+    pub slots: u64
+}
+
+pub struct BadProfile { pub why: str }
+
+const HEADER_BYTES: u64 = 24
+
+priv fn u16_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+priv fn u32_at(b: [u8], at: u64) -> u32 { u16_at(b, at) | (u16_at(b, at + 2) << 16) }
+
+/// Decodes a profile. `path` is only used to name the file in errors.
+pub fn decode(b: [u8], path: str, n_layers: u64, n_expert: u64) -> Profile fails { BadProfile } {
+    if b.len() < HEADER_BYTES {
+        fail BadProfile { why: "read_expert_profile: $path is too short to hold a header" }
+    }
+    if !b.starts_with(b"STRP") {
+        fail BadProfile { why: "read_expert_profile: $path does not start with STRP" }
+    }
+    // The version comes first: a later format is refused by number, not misread as this one.
+    let version = u32_at(b, 4)
+    if version != 1 {
+        fail BadProfile {
+            why: "read_expert_profile: $path is a version $version profile but this engine reads version 1 - it was written by a different release's tools/make_profile.py or --expert-profile-save",
+        }
+    }
+    let layers = u32_at(b, 8).to_u64()
+    let experts = u32_at(b, 12).to_u64()
+    if layers != n_layers || experts != n_expert {
+        fail BadProfile {
+            why: "read_expert_profile: $path is ${layers}x${experts} but this model is ${n_layers}x${n_expert} - it is a profile for a different artifact",
+        }
+    }
+    let slots = u32_at(b, 16).to_u64()
+    let n_ranked = u32_at(b, 20).to_u64()
+    if n_ranked > slots {
+        fail BadProfile { why: "read_expert_profile: the header claims more ranked pairs than slots" }
+    }
+    // Checked before anything is allocated, so a corrupt count cannot ask for gigabytes.
+    if (b.len() - HEADER_BYTES) / 4 < n_ranked {
+        fail BadProfile { why: "read_expert_profile: the ranked list is truncated" }
+    }
+    let ranked = Vec.with_capacity<Pair>(n_ranked)
+    for i in 0..n_ranked {
+        let layer = u16_at(b, HEADER_BYTES + i * 4)
+        let expert = u16_at(b, HEADER_BYTES + i * 4 + 2)
+        if layer >= n_layers || expert >= n_expert {
+            fail BadProfile {
+                why: "read_expert_profile: pair $i is (layer $layer, expert $expert), out of range",
+            }
+        }
+        ranked.push(Pair { layer, expert })
+    }
+    Profile { ranked, slots }
+}
+
+pub fn encode(ranked: [Pair], n_layers: u64, n_expert: u64) -> std.bytes.Bytes fails { BadProfile } {
+    if n_layers == 0 || n_expert == 0 || n_layers > 65_535 || n_expert > 65_535 {
+        fail BadProfile { why: "write_expert_profile: the model's layout does not fit the format" }
+    }
+    let table = Vec.filled<u32>(n_layers * n_expert, std.u32.MAX)
+    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + 4 * ranked.len() + 4 * table.len())
+    out.push_str("STRP")
+    out.push_u32_le(1)
+    out.push_u32_le(n_layers.to_u32())
+    out.push_u32_le(n_expert.to_u32())
+    out.push_u32_le(ranked.len().to_u32())
+    out.push_u32_le(ranked.len().to_u32())
+    for r in 0..ranked.len() {
+        let p = ranked[r]
+        if p.layer >= n_layers || p.expert >= n_expert {
+            fail BadProfile { why: "write_expert_profile: a ranked pair is out of range" }
+        }
+        table[p.layer.to_u64() * n_expert + p.expert.to_u64()] = r.to_u32()
+        out.push_u16_le(p.layer.to_u16())
+        out.push_u16_le(p.expert.to_u16())
+    }
+    for rank in table { out.push_u32_le(rank) }
+    out
+}
+
+pub fn read(path: str, n_layers: u64, n_expert: u64) -> Profile needs { std.sys.Fs } fails { BadProfile } {
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail BadProfile { why: "read_expert_profile: cannot open $path" },
+    }
+    decode(bytes, path, n_layers, n_expert)?
+}
+
+/// Writes the file in one step, so the next start never sees half a profile.
+pub fn write(path: str, ranked: [Pair], n_layers: u64, n_expert: u64) needs { std.sys.Fs } fails { BadProfile } {
+    let bytes = encode(ranked, n_layers, n_expert)?
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        _ => fail BadProfile { why: "write_expert_profile: cannot write $path" },
+    }
+}
+
+/// Ranks every expert from what a run learned: the experts in VRAM now, then the hottest, then the
+/// order of the profile the run started from, then the index. `heat` may be empty.
+pub fn rank_learned(n_layers: u64, n_expert: u64, resident: [u8], heat: [f64], prior: [Pair]) -> Vec<Pair> {
+    let n = n_layers * n_expert
+    let prior_rank = Vec.filled<u64>(n, std.u64.MAX)
+    for r in 0..prior.len() {
+        let p = prior[r]
+        if p.layer < n_layers && p.expert < n_expert {
+            let at = p.layer.to_u64() * n_expert + p.expert.to_u64()
+            if prior_rank[at] == std.u64.MAX { prior_rank[at] = r }
+        }
+    }
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { a, b =>
+        let a_in = a < resident.len() && resident[a] != 0
+        let b_in = b < resident.len() && resident[b] != 0
+        if a_in != b_in { return if a_in { .Less } else { .Greater } }
+        let a_heat = if a < heat.len() { heat[a] } else { 0.0 }
+        let b_heat = if b < heat.len() { heat[b] } else { 0.0 }
+        if a_heat != b_heat { return if a_heat > b_heat { .Less } else { .Greater } }
+        if prior_rank[a] != prior_rank[b] { return prior_rank[a].cmp(prior_rank[b]) }
+        a.cmp(b)
+    }
+    [Pair { layer: (i / n_expert).to_u32(), expert: (i % n_expert).to_u32() } for i in order]
+}

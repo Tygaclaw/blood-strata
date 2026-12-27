@@ -1,0 +1,56 @@
+namespace strata.cache
+
+const ROOMY: Vram = Vram { free: 1_000_000, total: 1_000_000 }
+
+test "slots go out in order, and a full cache admits nobody" {
+    let c = ExpertCache.open(2, 4, 8, 16, ROOMY)?
+    assert c.slot_of(0, 3).is_none()
+    assert c.admit(0, 3) == .Some(0)
+    assert c.admit(3, 7) == .Some(1)
+    assert c.admit(0, 3) == .Some(0)
+    assert c.admit(1, 1).is_none()
+    assert c.admit(4, 0).is_none() && c.slot_of(0, 8).is_none()
+    assert c.resident() == 2
+}
+
+test "per-layer admission keeps one layer from taking every slot" {
+    let c = ExpertCache.open(7, 3, 8, 16, ROOMY, true)?
+    assert c.admit(0, 0) == .Some(0) && c.admit(0, 1) == .Some(1)
+    assert c.admit(0, 2).is_none()
+    assert c.layer_slots(2) == (4, 7)
+    assert c.admit(2, 0) == .Some(4)
+}
+
+test "an expert moves in, is verified, and gives its slot away" {
+    let c = ExpertCache.open_sized([300, 10], 2, 4, ROOMY)?
+    assert c.slot_bytes(0) == 512 && c.slot_bytes(1) == 256
+    let _ = c.admit(1, 2)
+    let blob = Vec.filled<u8>(300, 7)
+    c.fill_slot(0, blob)?
+    c.verify_slot(0, blob)?
+    blob[299] = 8
+    assert (try c.verify_slot(0, blob)).is_err()
+    c.replace(1, 2, 0, 1)
+    assert c.slot_of(1, 2).is_none() && c.slot_of(0, 1) == .Some(0)
+}
+
+test "scattered parts land in place and the tail is cleared" {
+    let c = ExpertCache.open(1, 1, 1, 8, ROOMY)?
+    c.fill_slot(0, [9, 9, 9, 9, 9, 9, 9, 9])?
+    c.fill_slot_parts(0, [1, 2, 3, 4], [Part { from: 2, len: 2, at: 0 }, Part { from: 0, len: 2, at: 2 }])?
+    c.verify_slot(0, [3, 4, 1, 2, 0, 0, 0, 0])?
+}
+
+test "writes that do not fit, or come after sealing, are refused" {
+    let c = ExpertCache.open(1, 1, 1, 8, ROOMY)?
+    assert (try c.fill_slot(0, Vec.filled<u8>(9, 0))).is_err()
+    assert (try c.fill_slot(1, [1])).is_err()
+    assert (try c.fill_slot_parts(0, [1, 2], [Part { from: 0, len: 2, at: 7 }])).is_err()
+    c.seal()
+    assert (try c.fill_slot(0, [1])).is_err()
+    assert c.admit(0, 0).is_none()
+}
+
+test "a cache the card cannot hold is refused" {
+    assert (try ExpertCache.open(100, 1, 1, 100, Vram { free: 9_999, total: 20_000 })).is_err()
+}

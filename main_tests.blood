@@ -1,0 +1,40 @@
+namespace strata
+
+test "plan prints the original's report" {
+    assert run_plan(["plan"])? == """
+    memory plan  --max-context 20480
+      KV + indexer keys   0.267387 GB
+      recurrent state     0.117670 GB  (GDN recurrence + conv history, NOT evictable)
+      expert cache        11.614943 GB  (8402 slots of 1,382,400 B)
+      VRAM pool           12.000000 GB
+      expert arena (DRAM) 0.000000 GB
+
+    """
+}
+
+/// The exit status `main` gives a failed command.
+priv fn status(args: Vec<str>) -> u8 {
+    try {
+        if args[0] == "tier" {
+            let _ = run_tier(args)?
+        } else {
+            let _ = run_plan(args)?
+        }
+        0
+    } catch {
+        BadUsage { .. } => 2,
+        plan.DoesNotClose { .. } => 1,
+        tier.BadTable { .. } => 1,
+    }
+}
+
+test "weights bigger than the card are refused" {
+    assert status(["plan", "--vram", "4000000000", "--dense", "5000000000"]) == 1
+}
+
+test "a flag without a value, or an unknown one, is refused" {
+    assert status(["plan", "--vram"]) == 2
+    assert status(["plan", "--vrm", "1"]) == 2
+    assert status(["plan", "--vram", "12GB"]) == 2
+    assert status(["tier", "--vram-gib", "8"]) == 2
+}

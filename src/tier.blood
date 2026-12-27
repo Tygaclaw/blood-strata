@@ -1,0 +1,379 @@
+/// The three-tier planner: which experts sit in VRAM, which in pinned RAM and which stay on the SSD.
+/// Ported from Strata's `engine/include/strata/ling32/ling32_tier_planner.hpp`.
+///
+/// Experts are stored in order of use, rank 0 being the most used expert of every layer. The first R
+/// ranks of all layers are therefore one contiguous byte range, so a tier is loaded with a single
+/// sequential read.
+namespace strata.tier
+
+const MIB: u64 = 1_048_576
+const GIB: u64 = 1_073_741_824
+
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Every expert is on the card.
+    A
+    /// The card, with everything else in pinned RAM.
+    B
+    /// The card, then RAM, then direct reads from the SSD.
+    C
+}
+
+@derive(Copy, Eq)
+pub enum Request { Auto, Vram, Hybrid, Nvme }
+
+@derive(Copy, Eq)
+pub enum PoolChoice { Auto, On, Off }
+
+pub fn Mode.name(m: Mode) -> str {
+    match m {
+        .A => "A (all resident)",
+        .B => "B (card + pinned RAM)",
+        .C => "C (card + RAM + SSD, O_DIRECT)",
+    }
+}
+
+/// One 32-byte expert directory entry of a `.strata` file.
+@derive(Copy)
+pub struct ExpertEntry {
+    pub expert_id: u16 = 0
+    pub gu_code_id: u8 = 0
+    pub dn_code_id: u8 = 0
+    pub cluster_id: u16 = 0
+    pub flags: u16 = 0
+    pub body_offset: u64 = 0
+    pub body_bytes: u32 = 0
+    pub dn_offset: u32 = 0
+    /// The expert's position in its layer's order of use.
+    pub rank: u32 = 0
+    pub aux: u32 = 0
+}
+
+pub struct RankTable {
+    pub n_exp: u64
+    pub n_moe: u64
+    /// `prefix[r]` is the size of every expert ranked before `r`, in all layers.
+    pub prefix: Vec<u64>
+    pub total: u64
+    pub max_slab: u64
+    pub min_slab: u64
+    /// The largest slab below `max_slab`: the size class nearly every expert fits.
+    pub small_slab: u64
+    pub n_big: u64
+}
+
+pub struct BadTable { pub why: str }
+
+pub fn RankTable.bytes_of_ranks(t: RankTable, r: u64) -> u64 { t.prefix[std.num.min(r, t.n_exp)] }
+
+/// The most ranks whose bytes fit `budget`.
+pub fn RankTable.ranks_fitting(t: RankTable, budget: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.n_exp
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if t.prefix[mid] <= budget { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+pub fn RankTable.build(dir: [ExpertEntry], n_exp: u64) -> RankTable fails { BadTable } {
+    let n = dir.len()
+    if n_exp == 0 || n == 0 || n % n_exp != 0 {
+        fail BadTable { why: "rank table: the directory size is not a multiple of the expert count" }
+    }
+    let per_rank = Vec.filled<u64>(n_exp, 0)
+    let first_off = Vec.filled<u64>(n_exp, std.u64.MAX)
+    let last_end = Vec.filled<u64>(n_exp, 0)
+    let max_slab: u64 = 0
+    let min_slab = std.u64.MAX
+    for e in dir {
+        let r = e.rank.to_u64()
+        if r >= n_exp { fail BadTable { why: "rank table: a rank is out of range" } }
+        let bytes = e.body_bytes.to_u64()
+        per_rank[r] += bytes
+        first_off[r] = std.num.min(first_off[r], e.body_offset)
+        last_end[r] = std.num.max(last_end[r], e.body_offset + bytes)
+        max_slab = std.num.max(max_slab, bytes)
+        min_slab = std.num.min(min_slab, bytes)
+    }
+    let n_big: u64 = 0
+    let small_slab: u64 = 0
+    for e in dir {
+        let bytes = e.body_bytes.to_u64()
+        if bytes == max_slab { n_big += 1 } else { small_slab = std.num.max(small_slab, bytes) }
+    }
+    let prefix = Vec.with_capacity<u64>(n_exp + 1)
+    let at: u64 = 0
+    prefix.push(0)
+    for r in 0..n_exp {
+        let end = at + per_rank[r]
+        // A gap or an overlap would mean a tier is no longer one byte range.
+        if first_off[r] != at || last_end[r] != end {
+            fail BadTable {
+                why: "rank table: Section 4 is not laid out in (rank, layer) order without gaps at rank $r",
+            }
+        }
+        prefix.push(end)
+        at = end
+    }
+    RankTable { n_exp, n_moe: n / n_exp, prefix, total: at, max_slab, min_slab, small_slab, n_big }
+}
+
+/// What the machine has free.
+@derive(Copy)
+pub struct Hardware {
+    pub vram_bytes: u64 = 0
+    pub ram_bytes: u64 = 0
+    pub num_gpus: u64 = 1
+}
+
+/// What the user asked for. A budget of 0 means "work it out from the hardware".
+pub struct Options {
+    pub tier: Request = .Auto
+    pub vram_budget: u64 = 0
+    pub ram_budget: u64 = 0
+    /// Lets mode C skip a cold expert. It changes answers, so it is never on by default.
+    pub turbo_ssd: bool = false
+    pub prefetch: bool = true
+    /// Experts prefetched per layer for a decoded token. `.None` lets the mode decide.
+    pub prefetch_width: Option<u64> = .None
+    /// Direct reads in flight.
+    pub io_qd: u64 = 16
+    pub mtp_bytes: u64 = 0
+    pub mtp_expert_bytes: u64 = 0
+    pub mtp_in_pool: bool = false
+    /// `.Auto` uses one LRU pool of expert slots on cards whose budget is at most this.
+    pub pool_auto_max: u64 = 34_896_609_280
+    pub pool: PoolChoice = .Auto
+    /// Two slot sizes, so the few biggest experts do not set the size of every slot. The original
+    /// reads this from `STRATA_L32_BIGSLOTS`.
+    pub size_classes: bool = true
+}
+
+/// What the engine needs on the card besides experts.
+@derive(Copy)
+pub struct Sizes {
+    pub trunk_bytes: u64 = 0
+    pub lookahead_bytes: u64 = 0
+    pub latent_bytes: u64 = 0
+    pub chunk: u64 = 256
+    /// Rows of the logits buffer; 0 means a whole chunk.
+    pub logits_rows: u64 = 0
+    pub vocab: u64 = 157_184
+}
+
+pub struct TierPlan {
+    pub ok: bool = false
+    pub error: str = ""
+    pub notes: Vec<str> = []
+    pub mode: Mode = .A
+    pub lookahead_k: u64 = 0
+    pub prefetch: bool = true
+    pub prefetch_width: Option<u64> = .None
+    pub io_qd: u64 = 16
+    pub turbo_ssd: bool = false
+    pub vram_ranks: u64 = 0
+    pub ram_ranks: u64 = 0
+    pub vram_prefix_bytes: u64 = 0
+    pub ram_prefix_bytes: u64 = 0
+    pub ssd_bytes: u64 = 0
+    pub dyn_slots: u64 = 0
+    pub dyn_big: u64 = 0
+    pub slot_small: u64 = 0
+    pub pool_mode: bool = false
+    pub slot_bytes: u64 = 0
+    pub dyn_bytes: u64 = 0
+    pub ring_slots: u64 = 0
+    pub ring_bytes: u64 = 0
+    pub vram_fixed: u64 = 0
+    pub vram_total_planned: u64 = 0
+    pub host_fixed: u64 = 0
+    pub ram_total_planned: u64 = 0
+    pub vram_budget: u64 = 0
+    pub ram_budget: u64 = 0
+}
+
+@inline
+priv fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn plan_tier(hw: Hardware, rq: Options, rt: RankTable, sz: Sizes) -> TierPlan {
+    let p = TierPlan {
+        prefetch: rq.prefetch,
+        prefetch_width: rq.prefetch_width,
+        io_qd: std.num.clamp(rq.io_qd, 1, 64),
+        slot_bytes: rt.max_slab,
+    }
+    let slab = std.num.max(1, rt.max_slab)
+
+    // VRAM: what is free less a reserve, or the user's own budget.
+    let vram_total = hw.vram_bytes * std.num.max(1, hw.num_gpus)
+    p.vram_budget = if rq.vram_budget != 0 { rq.vram_budget } else { minus(vram_total, 600 * MIB) }
+    if rq.vram_budget > vram_total {
+        p.notes.push("--vram-budget-gib is above what the card has free; using what is free")
+        p.vram_budget = vram_total
+    }
+    let kda_state = 2 * 35 * 2 * MIB
+    let logits_rows = if sz.logits_rows > 0 { std.num.min(sz.logits_rows, sz.chunk) } else { sz.chunk }
+    let activations = sz.chunk * 1200 * 1024 + logits_rows * sz.vocab * 4 + 64 * MIB
+    let lookahead = if rq.prefetch { sz.lookahead_bytes } else { 0 }
+    p.vram_fixed = 550 * MIB + sz.trunk_bytes + sz.latent_bytes + kda_state + activations + lookahead
+    // The pool layout was measured to leave 1.7 to 2.1 GiB unused with the figures above, so it runs
+    // with a smaller reserve and a smaller margin.
+    let pool_mode = match rq.pool {
+        .On => true,
+        .Off => false,
+        .Auto => p.vram_budget <= rq.pool_auto_max,
+    }
+    if pool_mode {
+        if rq.vram_budget == 0 { p.vram_budget = minus(vram_total, 256 * MIB) }
+        p.vram_fixed = minus(p.vram_fixed, 512 * MIB)
+    }
+    let margin = p.vram_budget / (if pool_mode { 100 } else { 40 })
+    let vram_free = minus(p.vram_budget, p.vram_fixed + margin)
+
+    // RAM: what is available less headroom for the system, or the user's own budget.
+    let ram_cap = if rq.ram_budget != 0 { rq.ram_budget } else { minus(hw.ram_bytes, 6 * GIB) }
+    if rq.tier == .Nvme && rq.ram_budget == 0 {
+        ram_cap = std.num.min(ram_cap, 16 * GIB)
+        p.notes.push("--tier nvme without --ram-budget-gib: assuming a 16 GiB RAM budget")
+    }
+    if rq.ram_budget != 0 && rq.ram_budget > hw.ram_bytes {
+        ram_cap = hw.ram_bytes
+        p.notes.push("--ram-budget-gib is above the available RAM; using the available RAM")
+    }
+    p.ram_budget = ram_cap
+    p.host_fixed = 1536 * MIB
+    if pool_mode && rq.mtp_in_pool { p.host_fixed += rq.mtp_expert_bytes }
+    let ram_free = minus(ram_cap, p.host_fixed)
+
+    // Mode A: everything fits the card.
+    if rq.tier != .Hybrid && rq.tier != .Nvme && vram_free >= rt.total {
+        p.mode = .A
+        p.vram_ranks = rt.n_exp
+        p.vram_prefix_bytes = rt.total
+        p.vram_total_planned = p.vram_fixed + rt.total
+        p.prefetch = false
+        p.ok = true
+        return p
+    }
+    if rq.tier == .Vram {
+        let need = (p.vram_fixed + rt.total) / GIB
+        p.error = "--tier vram: the card cannot hold everything (needs $need GiB, budget ${p.vram_budget / GIB} GiB)"
+        return p
+    }
+
+    // Modes B and C keep a pool of slots on the card that experts move through.
+    let slots = std.num.clamp(std.num.min(4096 * MIB, p.vram_budget / 8) / slab, 24, 800)
+    p.dyn_bytes = slots * rt.max_slab
+    if pool_mode {
+        p.pool_mode = true
+        // The draft model's resident bytes come out of the pool.
+        let pool_free = vram_free
+        if rq.mtp_bytes != 0 {
+            let resident = if rq.mtp_in_pool && rq.mtp_bytes > rq.mtp_expert_bytes {
+                rq.mtp_bytes - rq.mtp_expert_bytes
+            } else { rq.mtp_bytes }
+            pool_free = minus(vram_free, resident + 200 * MIB)
+        }
+        slots = std.num.clamp(pool_free / slab, 24, 8192)
+        p.dyn_bytes = slots * rt.max_slab
+        let few_big = rt.n_big * 20 < rt.n_exp * rt.n_moe
+        if rq.size_classes && rt.small_slab > 0 && rt.small_slab < rt.max_slab && few_big {
+            let big = std.num.clamp(slots / 80, 24, 64)
+            let big_bytes = big * rt.max_slab
+            let small = minus(pool_free, big_bytes) / rt.small_slab
+            p.dyn_big = big
+            p.slot_small = rt.small_slab
+            slots = std.num.clamp(small + big, 24, 8192)
+            p.dyn_bytes = (slots - big) * rt.small_slab + big_bytes
+        }
+    }
+    p.dyn_slots = slots
+    p.vram_ranks = if pool_mode { 0 } else { rt.ranks_fitting(minus(vram_free, p.dyn_bytes)) }
+    p.vram_prefix_bytes = rt.bytes_of_ranks(p.vram_ranks)
+    let rest = rt.total - p.vram_prefix_bytes
+    p.vram_total_planned = p.vram_fixed + p.dyn_bytes + p.vram_prefix_bytes + margin
+    if p.vram_total_planned > p.vram_budget {
+        p.notes.push("the VRAM budget is below the engine's fixed needs: the hot prefix is empty, every expert comes through the dynamic slots")
+    }
+
+    let b_fits = ram_free >= rest
+    if rq.tier == .Hybrid && !b_fits {
+        p.error = "--tier hybrid: the experts that do not fit the card (${rest / GIB} GiB) do not fit the RAM budget (${ram_free / GIB} GiB)"
+        return p
+    }
+    if rq.prefetch_width.is_none() { p.prefetch_width = .Some(4) }
+    if rq.tier != .Nvme && b_fits {
+        p.mode = .B
+        // Measured: the pool layout does better with a shorter, more accurate lookahead.
+        p.lookahead_k = if pool_mode { 2 } else { 4 }
+        p.ram_ranks = rt.n_exp - p.vram_ranks
+        p.ram_prefix_bytes = rest
+        p.ram_total_planned = p.host_fixed + rest
+        p.ok = true
+        return p
+    }
+
+    // Mode C: SSD reads land in a pinned ring, and RAM keeps the next hottest ranks.
+    p.mode = .C
+    p.lookahead_k = 4
+    p.turbo_ssd = rq.turbo_ssd
+    let ring_target = if ram_free >= 6 * GIB { 1024 * MIB } else { 512 * MIB }
+    p.ring_slots = std.num.max(2 * p.io_qd + 8, ring_target / slab)
+    p.ring_bytes = p.ring_slots * rt.max_slab
+    let warm = minus(ram_free, p.ring_bytes + 256 * MIB)
+    let held = rt.ranks_fitting(p.vram_prefix_bytes + warm)
+    p.ram_ranks = minus(held, p.vram_ranks)
+    p.ram_prefix_bytes = rt.bytes_of_ranks(held) - p.vram_prefix_bytes
+    p.ssd_bytes = rt.total - p.vram_prefix_bytes - p.ram_prefix_bytes
+    p.ram_total_planned = p.host_fixed + p.ring_bytes + p.ram_prefix_bytes
+    p.ok = true
+    if p.ssd_bytes == 0 {
+        p.notes.push("everything fits the card and the RAM: Mode C degenerates to Mode B (no SSD reads)")
+    }
+    p
+}
+
+priv fn gib(bytes: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1073741824.0, 2)
+}
+
+/// The one-line summary the original prints, character for character.
+pub fn TierPlan.describe(p: TierPlan) -> str {
+    let s = "tier ${p.mode.name()}: lookahead k=${p.lookahead_k}"
+    if !p.prefetch { s.push(" (prefetch OFF)") }
+    s.push(", VRAM ${p.vram_ranks} ranks/layer (${gib(p.vram_prefix_bytes)} GiB)")
+    s.push(" + ${p.dyn_slots} dynamic slots (${gib(p.dyn_bytes)} GiB)")
+    s.push(", RAM ${p.ram_ranks} ranks/layer (${gib(p.ram_prefix_bytes)} GiB)")
+    if p.ring_slots != 0 { s.push(", ring ${p.ring_slots} slots") }
+    s.push(", SSD ${gib(p.ssd_bytes)} GiB")
+    if p.turbo_ssd { s.push(", TURBO-SSD") }
+    s.push("; VRAM plan ${gib(p.vram_total_planned)} of ${gib(p.vram_budget)} GiB (fixed ${gib(p.vram_fixed)})")
+    s.push(", RAM plan ${gib(p.ram_total_planned)} of ${gib(p.ram_budget)} GiB")
+    if !p.ok { s.push(" [NOT FEASIBLE]") }
+    s
+}
+
+pub const MTP_MIN_LINK_GBPS: f64 = 32.0
+pub const MTP_MIN_CARD_EXPERTS: u64 = 4500
+pub const MTP_MIN_LINK_WITH_POOL_GBPS: f64 = 16.0
+
+/// Whether the draft model earns its place on this card. The limits are Strata's measurements.
+pub fn mtp_auto_pays(mode: Mode, unified: bool, h2d_gbps: f64, card_experts: Option<u64> = .None) -> (bool, str) {
+    if unified { return (true, "unified memory: no link to wait for") }
+    if mode == .A { return (true, "all experts resident: no link to wait for") }
+    if mode == .C { return (false, "the SSD tier is slower than any drafter gain") }
+    if h2d_gbps <= 0.0 { return (false, "the host-to-device link could not be measured") }
+    if card_experts is .Some(n) {
+        if n < MTP_MIN_CARD_EXPERTS {
+            return (false, "tier B with fewer than 4500 experts on the card: a 2-token verify misses twice as much as one token")
+        }
+        if h2d_gbps < MTP_MIN_LINK_WITH_POOL_GBPS {
+            return (false, "tier B over a link below 16 GB/s: not measured with a big pool")
+        }
+        return (true, "tier B with a big card pool (>= 4500 experts): the GPU, not the link, limits the step")
+    }
+    if h2d_gbps >= MTP_MIN_LINK_GBPS { return (true, "the host-to-device link has room (>= 32 GB/s)") }
+    (false, "tier B over a link below 32 GB/s: the controller never finds a gain")
+}

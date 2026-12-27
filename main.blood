@@ -1,0 +1,176 @@
+/// The `blood-strata` command: answers where a model's weights would go on a given machine.
+namespace strata
+
+const USAGE: str = """
+usage: blood-strata plan [--max-context N] [--vram BYTES] [--dense B] [--embd B]
+                         [--workspace B] [--state B] [--pool B]
+       blood-strata tier --vram-gib N --ram-gib N --layers N --experts N --slab-bytes B
+                         [--tier auto|vram|hybrid|nvme] [--tier-pool auto|on|off]
+                         [--vram-budget-gib N] [--ram-budget-gib N] [--trunk-mib N]
+
+plan   splits VRAM between the KV cache, recurrent state and expert cache slots.
+       --state defaults to the model's own recurrent state, not to 0.
+tier   decides which experts go to VRAM, RAM and SSD, for a model whose experts
+       are all --slab-bytes long. --trunk-mib (default 3900) is everything else
+       the engine keeps on the card.
+"""
+
+pub struct BadUsage { pub why: str }
+
+priv struct Args {
+    names: Vec<str>
+    values: Vec<str>
+}
+
+priv fn read_flags(args: Vec<str>, allowed: Vec<str>) -> Args fails { BadUsage } {
+    let out = Args { names: [], values: [] }
+    let i: u64 = 1
+    while i < args.len() {
+        if !allowed.contains(args[i]) { fail BadUsage { why: "unknown argument: ${args[i]}" } }
+        if i + 1 >= args.len() { fail BadUsage { why: "${args[i]} needs a value" } }
+        out.names.push(args[i].clone())
+        out.values.push(args[i + 1].clone())
+        i += 2
+    }
+    out
+}
+
+/// The last value given for a flag, as the original's option loop keeps it.
+priv fn Args.text(a: Args, name: str) -> Option<str> {
+    let last: Option<str> = .None
+    for i in 0..a.names.len() {
+        if a.names[i] == name { last = .Some(a.values[i].clone()) }
+    }
+    last
+}
+
+priv fn Args.number(a: Args, name: str) -> Option<u64> fails { BadUsage } {
+    let .Some(text) = a.text(name) else { return .None }
+    let n = std.num.parse_u64(text) catch {
+        _ => fail BadUsage { why: "$name needs a whole number, not '$text'" },
+    }
+    .Some(n)
+}
+
+priv fn Args.required(a: Args, name: str) -> u64 fails { BadUsage } {
+    let .Some(n) = a.number(name)? else { fail BadUsage { why: "$name is required" } }
+    n
+}
+
+pub fn run_plan(args: Vec<str>) -> str fails { BadUsage, plan.DoesNotClose } {
+    let a = read_flags(args, [
+        "--max-context",
+        "--vram",
+        "--dense",
+        "--embd",
+        "--workspace",
+        "--state",
+        "--pool",
+    ])?
+    let g = plan.Geometry {}
+    let costs = plan.Costs {
+        dense_bytes: a.number("--dense")? ?? 0,
+        embd_bytes: a.number("--embd")? ?? 0,
+        workspace_bytes: a.number("--workspace")? ?? 0,
+        state_bytes: a.number("--state")? ?? plan.state_bytes(g),
+    }
+    let vram = a.number("--pool")? ?? a.number("--vram")? ?? 12_000_000_000
+    let weights = costs.dense_bytes + costs.embd_bytes
+    // The original falls back to its 5.943 GB reference pool here, and so plans for memory the card
+    // does not have.
+    if weights >= vram {
+        fail plan.DoesNotClose { why: "the resident weights need $weights B and the card has $vram B" }
+    }
+    let p = plan.make_plan(a.number("--max-context")? ?? 20_480, g, costs, vram - weights)?
+    p.report()
+}
+
+pub fn run_tier(args: Vec<str>, size_classes: bool = true) -> str fails { BadUsage, tier.BadTable } {
+    let a = read_flags(args, [
+        "--vram-gib",
+        "--ram-gib",
+        "--layers",
+        "--experts",
+        "--slab-bytes",
+        "--tier",
+        "--tier-pool",
+        "--vram-budget-gib",
+        "--ram-budget-gib",
+        "--trunk-mib",
+    ])?
+    let gib: u64 = 1_073_741_824
+    let layers = a.required("--layers")?
+    let experts = a.required("--experts")?
+    let slab = a.required("--slab-bytes")?
+    if layers > 65_535 || experts > 65_535 || slab > std.u32.MAX {
+        fail BadUsage { why: "--layers, --experts or --slab-bytes is too large" }
+    }
+    let request = match a.text("--tier") ?? "auto" {
+        "auto" => tier.Request.Auto,
+        "vram" => tier.Request.Vram,
+        "hybrid" => tier.Request.Hybrid,
+        "nvme" => tier.Request.Nvme,
+        other => fail BadUsage { why: "--tier is auto, vram, hybrid or nvme, not '$other'" },
+    }
+    let pool = match a.text("--tier-pool") ?? "auto" {
+        "auto" => tier.PoolChoice.Auto,
+        "on" => tier.PoolChoice.On,
+        "off" => tier.PoolChoice.Off,
+        other => fail BadUsage { why: "--tier-pool is auto, on or off, not '$other'" },
+    }
+    let dir = Vec.with_capacity<tier.ExpertEntry>(layers * experts)
+    for i in 0..layers * experts {
+        dir.push(tier.ExpertEntry {
+            rank: (i / layers).to_u32(),
+            body_bytes: slab.to_u32(),
+            body_offset: i * slab,
+        })
+    }
+    let table = tier.RankTable.build(dir, experts)?
+    let hw = tier.Hardware {
+        vram_bytes: a.required("--vram-gib")? * gib,
+        ram_bytes: a.required("--ram-gib")? * gib,
+    }
+    let options = tier.Options {
+        tier: request,
+        pool,
+        size_classes,
+        vram_budget: (a.number("--vram-budget-gib")? ?? 0) * gib,
+        ram_budget: (a.number("--ram-budget-gib")? ?? 0) * gib,
+    }
+    let sizes = tier.Sizes { trunk_bytes: (a.number("--trunk-mib")? ?? 3900) * 1_048_576 }
+    let p = tier.plan_tier(hw, options, table, sizes)
+    let out = "${p.describe()}\n"
+    for n in p.notes { out.push("  note: $n\n") }
+    if !p.error.is_empty() { out.push("  error: ${p.error}\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let command = if args.is_empty() { "--help" } else { args[0].clone() }
+    try {
+        let out = match command {
+            "plan" => run_plan(args)?,
+            "tier" => run_tier(args, std.sys.Env.var("STRATA_L32_BIGSLOTS") != .Some("0"))?,
+            "--help" | "-h" => USAGE.clone(),
+            _ => fail BadUsage { why: "unknown command: $command" },
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("blood-strata: $why")
+            2
+        }
+        plan.DoesNotClose { why } => {
+            std.sys.Stdio.eprintln("blood-strata: $why")
+            1
+        }
+        tier.BadTable { why } => {
+            std.sys.Stdio.eprintln("blood-strata: $why")
+            1
+        }
+        std.sys.IoError { .. } => 1,
+    }
+}

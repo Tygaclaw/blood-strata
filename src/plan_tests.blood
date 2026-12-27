@@ -1,0 +1,25 @@
+namespace strata.plan
+
+test "the geometry costs 13,056 bytes a token and 117.7 MB of state" {
+    assert kv_bytes_per_token(Geometry {}) == 13_056
+    assert state_bytes(Geometry {}) == 117_669_888
+}
+
+test "the reference pool leaves 4,020 slots at 20K context" {
+    let p = make_plan(20_480, Geometry {}, Costs { state_bytes: state_bytes(Geometry {}) })?
+    assert p.cache_slots == (VRAM_POOL_BYTES - 20_480 * 13_056 - 117_669_888) / 1_382_400
+    assert p.vram_used <= p.vram_budget
+}
+
+test "a plan that cannot be honoured is refused" {
+    let too_long = (try make_plan(1_000_000, Geometry {}, Costs {})).err()
+    assert too_long is .Some(_)
+    let no_slot = (try make_plan(0, Geometry {}, Costs {}, 1_382_399)).err()
+    assert no_slot is .Some(_)
+}
+
+test "a context whose cost wraps around u64 is refused" {
+    // 2^64 / 13,056 rounded up: with wrapping arithmetic this context looks almost free.
+    let wraps = std.u64.MAX / 13_056 + 1
+    assert (try make_plan(wraps, Geometry {}, Costs {})).is_err()
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "strata"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "strata.main"
+    caps: [.Fs, .Env, .Stdio]
+}

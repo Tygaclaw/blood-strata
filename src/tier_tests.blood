@@ -1,0 +1,110 @@
+/// The cases of Strata's `tests/ling32/ling32_tier_planner_test.cpp`.
+namespace strata.tier
+
+priv fn synthetic(layers: u64, experts: u64, bytes: u64 -> u64) -> Vec<ExpertEntry> {
+    let d = Vec.with_capacity<ExpertEntry>(layers * experts)
+    let off: u64 = 0
+    for r in 0..experts {
+        for _ in 0..layers {
+            d.push(ExpertEntry { rank: r.to_u32(), body_bytes: bytes(r).to_u32(), body_offset: off })
+            off += bytes(r)
+        }
+    }
+    d
+}
+
+/// 512 experts in 40 layers, about 72 GiB, with the hot ranks bigger.
+priv fn real_sized() -> RankTable fails { BadTable } {
+    let d = synthetic(40, 512) { r =>
+        if r < 64 { 6_045_696 } else if r < 200 { 4_521_984 } else { 3_096_576 }
+    }
+    RankTable.build(d, 512)?
+}
+
+priv fn sizes() -> Sizes {
+    Sizes { trunk_bytes: 3900 * MIB, latent_bytes: 8192 * 7 * 576 * 4 }
+}
+
+priv fn machine(vram_gib: u64, ram_gib: u64) -> Hardware {
+    Hardware { vram_bytes: vram_gib * GIB, ram_bytes: ram_gib * GIB }
+}
+
+test "ranks fit a budget exactly" {
+    let t = RankTable.build(synthetic(6, 32) { r => (3 + r % 3) * 262_144 }, 32)?
+    assert t.prefix.len() == 33 && t.prefix[0] == 0
+    for r in 0..32u64 { assert t.prefix[r + 1] - t.prefix[r] == 6 * (3 + r % 3) * 262_144 }
+    assert t.ranks_fitting(t.prefix[10]) == 10
+    assert t.ranks_fitting(t.prefix[10] - 1) == 9
+    assert t.ranks_fitting(std.u64.MAX) == 32
+    assert t.ranks_fitting(0) == 0
+}
+
+test "a directory with a gap is refused" {
+    let d = synthetic(6, 32) { r => (3 + r % 3) * 262_144 }
+    d[5].body_offset += 16_384
+    assert (try RankTable.build(d, 32)).is_err()
+}
+
+test "96 GiB of VRAM holds everything" {
+    let p = plan_tier(machine(96, 64), Options {}, real_sized()?, sizes())
+    assert p.ok && p.mode == .A && p.vram_ranks == 512 && p.lookahead_k == 0
+}
+
+test "24 GiB of VRAM and 128 GiB of RAM use a pool" {
+    let t = real_sized()?
+    let p = plan_tier(machine(24, 128), Options {}, t, sizes())
+    assert p.ok && p.mode == .B && p.lookahead_k == 2 && p.pool_mode && p.vram_ranks == 0
+    assert p.dyn_slots > 1000 && p.ram_prefix_bytes == t.total && p.ssd_bytes == 0
+    assert p.vram_total_planned <= p.vram_budget
+    let old = plan_tier(machine(24, 128), Options { pool: .Off }, t, sizes())
+    assert old.ok && old.mode == .B && old.lookahead_k == 4 && !old.pool_mode
+    assert old.vram_ranks > 0 && old.vram_ranks < 512
+    assert old.vram_prefix_bytes + old.ram_prefix_bytes == t.total
+}
+
+test "a draft model takes its bytes out of the pool" {
+    let t = real_sized()?
+    let without = plan_tier(machine(24, 128), Options {}, t, sizes())
+    let with_draft = plan_tier(machine(24, 128), Options { mtp_bytes: GIB }, t, sizes())
+    assert with_draft.dyn_slots < without.dyn_slots
+}
+
+test "a small machine reads the coldest experts from the SSD" {
+    let t = real_sized()?
+    let p = plan_tier(machine(8, 64), Options { ram_budget: 16 * GIB }, t, sizes())
+    assert p.ok && p.mode == .C && p.lookahead_k == 4 && p.ring_slots >= 40 && p.ssd_bytes > 0
+    assert p.vram_prefix_bytes + p.ram_prefix_bytes + p.ssd_bytes == t.total
+    assert p.ram_total_planned <= p.ram_budget
+    assert !p.turbo_ssd
+}
+
+test "a tier that cannot hold the model is refused" {
+    let t = real_sized()?
+    let hybrid = plan_tier(machine(8, 64), Options { tier: .Hybrid, ram_budget: 16 * GIB }, t, sizes())
+    assert !hybrid.ok && !hybrid.error.is_empty()
+    let vram = plan_tier(machine(8, 64), Options { tier: .Vram }, t, sizes())
+    assert !vram.ok && !vram.error.is_empty()
+}
+
+test "a bigger card never holds fewer ranks" {
+    let t = real_sized()?
+    let last: u64 = 0
+    let cards: Vec<u64> = [8, 10, 12, 16, 24, 32, 48, 64]
+    for g in cards {
+        let p = plan_tier(machine(g, 128), Options {}, t, sizes())
+        assert p.ok && p.vram_ranks >= last
+        last = p.vram_ranks
+    }
+}
+
+test "the draft model pays where Strata measured that it does" {
+    assert mtp_auto_pays(.A, false, 0.0).0
+    assert mtp_auto_pays(.B, true, 0.0).0
+    assert mtp_auto_pays(.B, false, 32.0).0
+    assert mtp_auto_pays(.B, false, 46.0, .Some(5466)).0
+    assert mtp_auto_pays(.B, false, 25.0, .Some(5958)).0
+    assert !mtp_auto_pays(.B, false, 39.0, .Some(2413)).0
+    assert !mtp_auto_pays(.B, false, 12.0, .Some(6000)).0
+    assert !mtp_auto_pays(.B, false, 24.4).0
+    assert !mtp_auto_pays(.C, false, 50.0).0
+}

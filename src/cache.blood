@@ -1,0 +1,263 @@
+/// The expert cache: fixed slots of card memory, the table that says which expert is in which slot,
+/// and the copies that move experts into them. Ported from Strata's `ExpertCache`
+/// (`engine/src/core/expert_cache.cpp`).
+///
+/// The arena here is ordinary host memory. Blood has no GPU backend, so putting it in VRAM needs a
+/// foreign call to the driver; the slot layout, the admission rules and the copies stay the same.
+namespace strata.cache
+
+/// The card's memory as the driver reports it.
+@derive(Copy)
+pub struct Vram {
+    pub free: u64
+    pub total: u64
+}
+
+/// One contiguous piece of an expert: `len` source bytes at `from` land `at` bytes into the slot.
+@derive(Copy)
+pub struct Part {
+    pub from: u64
+    pub len: u64
+    pub at: u64
+}
+
+pub struct CacheError { pub why: str }
+
+const EMPTY: u32 = std.u32.MAX
+
+/// Kernels read a little past an expert's last row, so this much after a short blob is zeroed.
+const TAIL_BYTES: u64 = 512
+
+pub struct ExpertCache {
+    priv arena: Vec<u8>
+    /// `offsets[i]..offsets[i + 1]` is slot `i`.
+    priv offsets: Vec<u64>
+    /// The largest slot's blob size.
+    priv blob: u64
+    priv n_layers: u64
+    priv n_expert: u64
+    priv residency: Vec<u32>
+    priv next_free: u64
+    priv layer_next: Vec<u64>
+    priv per_layer: bool
+    priv admitted: u64
+    priv fills: u64
+    priv sealed: bool
+}
+
+/// The arena bytes a sized slot takes: the blob and its guard, 256-byte aligned for vector loads.
+pub fn slot_stride(blob: u64, guard: u64 = 0) -> u64 { (blob + guard + 255) / 256 * 256 }
+
+priv fn gib(bytes: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1073741824.0, 2)
+}
+
+priv fn build(move offsets: Vec<u64>, blob: u64, n_layers: u64, n_expert: u64, per_layer: bool) -> ExpertCache {
+    let bytes = offsets[offsets.len() - 1]
+    let slots = offsets.len() - 1
+    let share = slots / n_layers
+    ExpertCache {
+        // Zeroed, so reading a slot before it is filled gives the same wrong answer every time.
+        arena: Vec.filled<u8>(bytes, 0),
+        offsets,
+        blob,
+        n_layers,
+        n_expert,
+        residency: Vec.filled<u32>(n_layers * n_expert, EMPTY),
+        next_free: 0,
+        layer_next: [l * share for l in 0..n_layers],
+        per_layer,
+        admitted: 0,
+        fills: 0,
+        sealed: false,
+    }
+}
+
+/// Refuses a request the card cannot hold, naming both figures, before allocating anything.
+priv fn check_room(slots: u64, blob: u64, vram: Vram) fails { CacheError } {
+    let want = slots * blob
+    if vram.free < want {
+        fail CacheError {
+            why: "ExpertCache: $slots slots x $blob B = ${gib(want)} GiB, but only ${gib(vram.free)} GiB of VRAM is free (${gib(vram.total - vram.free)} GiB of ${gib(vram.total)} GiB total). Lower --expert-cache.",
+        }
+    }
+}
+
+/// `per_layer` gives each layer its own share of the slots. Without it the first few layers to run
+/// take every slot, which held the original's hit rate at 2.97%.
+pub fn ExpertCache.open(
+    n_slots: u64,
+    n_layers: u64,
+    n_expert: u64,
+    blob_bytes: u64,
+    vram: Vram,
+    per_layer: bool = false,
+) -> ExpertCache fails { CacheError } {
+    if n_slots == 0 { fail CacheError { why: "ExpertCache: n_slots must be positive" } }
+    if n_layers == 0 || n_expert == 0 || blob_bytes == 0 {
+        fail CacheError { why: "ExpertCache: n_layers, n_expert and blob_bytes must all be positive" }
+    }
+    check_room(n_slots, blob_bytes, vram)?
+    build([i * blob_bytes for i in 0..n_slots + 1], blob_bytes, n_layers, n_expert, per_layer)
+}
+
+/// Slots of different sizes, back to back, for packs whose experts differ per layer.
+pub fn ExpertCache.open_sized(
+    slot_bytes: [u64],
+    n_layers: u64,
+    n_expert: u64,
+    vram: Vram,
+    guard: u64 = 0,
+    per_layer: bool = false,
+) -> ExpertCache fails { CacheError } {
+    if slot_bytes.is_empty() { fail CacheError { why: "ExpertCache: no slots" } }
+    if n_layers == 0 || n_expert == 0 {
+        fail CacheError { why: "ExpertCache: n_layers, n_expert and blob_bytes must all be positive" }
+    }
+    let offsets = Vec.with_capacity<u64>(slot_bytes.len() + 1)
+    let at: u64 = 0
+    let largest: u64 = 0
+    offsets.push(0)
+    for b in slot_bytes {
+        at += slot_stride(b, guard)
+        largest = std.num.max(largest, b)
+        offsets.push(at)
+    }
+    if at == 0 { fail CacheError { why: "ExpertCache: n_slots must be positive" } }
+    check_room(at, 1, vram)?
+    build(move offsets, largest, n_layers, n_expert, per_layer)
+}
+
+pub fn ExpertCache.slots(c: ExpertCache) -> u64 { c.offsets.len() - 1 }
+pub fn ExpertCache.bytes(c: ExpertCache) -> u64 { c.offsets[c.slots()] }
+pub fn ExpertCache.fills(c: ExpertCache) -> u64 { c.fills }
+
+/// Slots that hold an expert. Experts are never evicted here, so slots can stay empty.
+pub fn ExpertCache.resident(c: ExpertCache) -> u64 { if c.per_layer { c.admitted } else { c.next_free } }
+
+/// How many leading slots fit wholly inside the first `bytes` bytes.
+pub fn ExpertCache.slots_within(c: ExpertCache, bytes: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.slots()
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if c.offsets[mid] <= bytes { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// The slots `layer` may use under per-layer admission. The last layer takes the remainder.
+pub fn ExpertCache.layer_slots(c: ExpertCache, layer: u64) -> (u64, u64) {
+    if layer >= c.n_layers { return (0, 0) }
+    let share = c.slots() / c.n_layers
+    (layer * share, if layer == c.n_layers - 1 { c.slots() } else { (layer + 1) * share })
+}
+
+@inline
+priv fn found(slot: u32) -> Option<u32> { if slot == EMPTY { .None } else { .Some(slot) } }
+
+/// Where an expert is, or `.None` when the CPU has to compute it.
+@inline
+pub fn ExpertCache.slot_of(c: ExpertCache, layer: u64, expert: u64) -> Option<u32> {
+    if layer >= c.n_layers || expert >= c.n_expert { return .None }
+    found(c.residency[layer * c.n_expert + expert])
+}
+
+/// Claims the next free slot for an expert, or returns the one it already has. `.None` means full:
+/// which expert to evict is decided elsewhere, from measured heat.
+pub fn ExpertCache.admit(mut c: ExpertCache, layer: u64, expert: u64) -> Option<u32> {
+    if c.sealed || layer >= c.n_layers || expert >= c.n_expert { return .None }
+    let at = layer * c.n_expert + expert
+    if c.residency[at] != EMPTY { return found(c.residency[at]) }
+    let slot: u64 = 0
+    if c.per_layer {
+        slot = c.layer_next[layer]
+        if slot >= c.layer_slots(layer).1 { return .None }
+        c.layer_next[layer] = slot + 1
+        c.admitted += 1
+    } else {
+        slot = c.next_free
+        if slot >= c.slots() { return .None }
+        c.next_free = slot + 1
+    }
+    c.residency[at] = slot.to_u32()
+    .Some(slot.to_u32())
+}
+
+/// Hands one expert's slot to another once the new bytes are in place.
+pub fn ExpertCache.replace(mut c: ExpertCache, old_layer: u64, old_expert: u64, layer: u64, expert: u64) {
+    let from = old_layer * c.n_expert + old_expert
+    let slot = c.residency[from]
+    c.residency[layer * c.n_expert + expert] = slot
+    c.residency[from] = EMPTY
+}
+
+/// Stops all writes, once slots hold a format the fill calls would corrupt.
+pub fn ExpertCache.seal(mut c: ExpertCache) { c.sealed = true }
+
+pub fn ExpertCache.slot_bytes(c: ExpertCache, slot: u64) -> u64 {
+    if slot >= c.slots() { 0 } else { c.offsets[slot + 1] - c.offsets[slot] }
+}
+
+priv fn ExpertCache.writable(c: ExpertCache, call: str, slot: u64) fails { CacheError } {
+    if c.sealed { fail CacheError { why: "ExpertCache::$call: slot $slot after the cache was sealed" } }
+    if slot >= c.slots() {
+        fail CacheError { why: "ExpertCache::$call: slot $slot is outside 0..${c.slots() - 1}" }
+    }
+}
+
+priv fn ExpertCache.zero_tail(mut c: ExpertCache, slot: u64, used: u64) {
+    let from = c.offsets[slot] + used
+    let to = std.num.min(from + TAIL_BYTES, c.offsets[slot + 1])
+    std.slice.fill(mut c.arena.items.slice_mut(from, to), 0)
+}
+
+/// Copies an expert into its slot.
+pub fn ExpertCache.fill_slot(mut c: ExpertCache, slot: u64, blob: [u8]) fails { CacheError } {
+    c.writable("fill_slot", slot)?
+    let room = c.slot_bytes(slot)
+    if blob.len() > room {
+        fail CacheError { why: "ExpertCache::fill_slot: ${blob.len()} B do not fit slot $slot ($room B)" }
+    }
+    c.arena.copy_from_slice(c.offsets[slot], blob, 0, blob.len())
+    c.zero_tail(slot, blob.len())
+    c.fills += 1
+}
+
+/// Copies an expert whose pieces are not next to each other in `source`.
+pub fn ExpertCache.fill_slot_parts(mut c: ExpertCache, slot: u64, source: [u8], parts: [Part]) fails { CacheError } {
+    c.writable("fill_slot_parts", slot)?
+    let room = c.slot_bytes(slot)
+    let end: u64 = 0
+    for p in parts {
+        if p.at > room || p.len > room - p.at {
+            fail CacheError { why: "ExpertCache::fill_slot_parts: a part does not fit slot $slot ($room B)" }
+        }
+        end = std.num.max(end, p.at + p.len)
+    }
+    for p in parts { c.arena.copy_from_slice(c.offsets[slot] + p.at, source, p.from, p.len) }
+    c.zero_tail(slot, end)
+    c.fills += 1
+}
+
+/// Reads a slot back and compares it with its source. A table that is right about slots but wrong
+/// about bytes still produces plausible text, so this is the check that matters at startup.
+pub fn ExpertCache.verify_slot(c: ExpertCache, slot: u64, blob: [u8]) fails { CacheError } {
+    if slot >= c.slots() { fail CacheError { why: "ExpertCache::verify_slot: slot outside the arena" } }
+    let from = c.offsets[slot]
+    let n = std.num.min(blob.len(), c.slot_bytes(slot))
+    let got = c.arena.view_of()[from..from + n]
+    if got.eq(blob[0..n]) { return }
+    for i in 0..n {
+        if got[i] != blob[i] {
+            fail CacheError {
+                why: "ExpertCache::verify_slot: slot $slot differs from the arena at byte $i (of ${c.blob})",
+            }
+        }
+    }
+}
+
+/// The bytes of one slot, without copying them.
+pub fn ExpertCache.slot_view(c: ExpertCache, slot: u64) -> [u8] {
+    c.arena.items.slice(c.offsets[slot], c.offsets[slot + 1])
+}
